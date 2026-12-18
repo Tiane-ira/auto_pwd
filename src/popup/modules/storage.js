@@ -43,7 +43,7 @@ export function normalizeRule(rule) {
     ];
   } else {
     rule.fields = rule.fields.map((f, idx) => ({
-      id: (f && f.id) || generateUUID(),
+      id: (f && f.id !== undefined && f.id !== null && String(f.id).trim()) ? String(f.id).trim() : generateUUID(),
       name: (f && typeof f.name === 'string' ? f.name.trim() : '') || `表单项 ${idx + 1}`,
       selector: (f && typeof f.selector === 'string') ? f.selector.trim() : ''
     }));
@@ -55,8 +55,9 @@ export function normalizeRule(rule) {
   // 3. 规范化数据分组列表 (fillGroups)
   if (!rule.fillGroups || !Array.isArray(rule.fillGroups) || rule.fillGroups.length === 0) {
     const defaultValues = {};
+    const fallbackFillValue = (rule.fillValue !== undefined && rule.fillValue !== null) ? String(rule.fillValue) : '';
     rule.fields.forEach(f => {
-      defaultValues[f.id] = typeof rule.fillValue === 'string' ? rule.fillValue : '';
+      defaultValues[f.id] = fallbackFillValue;
     });
     rule.fillGroups = [
       {
@@ -69,17 +70,19 @@ export function normalizeRule(rule) {
   } else {
     rule.fillGroups = rule.fillGroups.map((g, idx) => {
       const gValues = (g && g.values && typeof g.values === 'object') ? { ...g.values } : {};
-      if (g && typeof g.value === 'string' && Object.keys(gValues).length === 0 && rule.fields[0]) {
-        gValues[rule.fields[0].id] = g.value;
+      if (g && g.value !== undefined && g.value !== null && Object.keys(gValues).length === 0 && rule.fields[0]) {
+        gValues[rule.fields[0].id] = String(g.value);
       }
       rule.fields.forEach(f => {
-        if (typeof gValues[f.id] !== 'string') {
+        if (gValues[f.id] === undefined || gValues[f.id] === null) {
           gValues[f.id] = '';
+        } else if (typeof gValues[f.id] !== 'string') {
+          gValues[f.id] = String(gValues[f.id]);
         }
       });
 
       return {
-        id: (g && g.id) || generateUUID(),
+        id: (g && g.id !== undefined && g.id !== null && String(g.id).trim()) ? String(g.id).trim() : generateUUID(),
         name: (g && typeof g.name === 'string' ? g.name.trim() : '') || (idx === 0 ? '默认分组' : `分组 ${idx + 1}`),
         isDefault: Boolean(g && g.isDefault),
         values: gValues
@@ -116,6 +119,10 @@ export function parseImportRules(rawContent) {
   let data;
   try {
     data = JSON.parse(cleanContent);
+    // 兼容被双重 JSON 序列化的字符串
+    if (typeof data === 'string') {
+      data = JSON.parse(data);
+    }
   } catch (err) {
     return { success: false, message: `JSON 语法解析失败: ${err.message}` };
   }
@@ -134,16 +141,30 @@ export function parseImportRules(rawContent) {
     }
   }
 
-  if (!rawList || !Array.isArray(rawList) || rawList.length === 0) {
+  if (!rawList || !Array.isArray(rawList)) {
     return { success: false, message: '未找到规则数组，请确保 JSON 包含 rules 列表或直接为规则数组' };
   }
 
+  if (rawList.length === 0) {
+    return { success: false, message: '规则列表为空，导入文件中没有任何可导入的规则' };
+  }
+
+  const isValidRuleCandidate = (item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const hasUrls = (Array.isArray(item.urls) && item.urls.length > 0) || (typeof item.url === 'string' && item.url.trim().length > 0);
+    const hasFields = Array.isArray(item.fields) && item.fields.length > 0;
+    const hasSelector = typeof item.selector === 'string' && item.selector.trim().length > 0;
+    const hasGroups = Array.isArray(item.fillGroups) && item.fillGroups.length > 0;
+    const hasFillValue = item.fillValue !== undefined && item.fillValue !== null && String(item.fillValue).trim().length > 0;
+    return hasUrls || hasFields || hasSelector || hasGroups || hasFillValue;
+  };
+
   const validRules = rawList
-    .filter(item => item && typeof item === 'object')
+    .filter(isValidRuleCandidate)
     .map(item => normalizeRule(JSON.parse(JSON.stringify(item))));
 
   if (validRules.length === 0) {
-    return { success: false, message: '规则列表中无可用有效规则' };
+    return { success: false, message: '规则列表中无可用有效规则，请检查配置内容是否为空或格式错误' };
   }
 
   return { success: true, rules: validRules };
@@ -190,27 +211,55 @@ export async function saveAutoFillStatus(enabled) {
   await chrome.storage.local.set({ autoFillEnabled: enabled });
 }
 
+// 生成导出的 JSON 字符串（纯函数，便于复用与单测）
+export function buildExportPayload(rules) {
+  const version = (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getManifest === 'function')
+    ? (chrome.runtime.getManifest().version || '2.1.2')
+    : '2.1.2';
+  const normalizedRules = (rules || []).map(r => normalizeRule(JSON.parse(JSON.stringify(r))));
+  return {
+    version,
+    exportedAt: new Date().toISOString(),
+    rules: normalizedRules
+  };
+}
+
 // 导出规则为 JSON 文件下载
 export function exportRulesToFile(rules) {
   if (!rules || rules.length === 0) {
     alert('没有规则可以导出');
-    return;
+    return false;
   }
-  const exportData = {
-    version: '2.1.1',
-    exportedAt: new Date().toISOString(),
-    rules: JSON.parse(JSON.stringify(rules))
-  };
+  const exportData = buildExportPayload(rules);
+  const jsonStr = JSON.stringify(exportData, null, 2);
 
-  const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
+  // 生成跨平台安全文件名（替换 Windows 非法字符 ':'）
+  const timestamp = new Date().toISOString().slice(0, 19).replace(/:/g, '-').replace('T', '_');
+  const filename = `auto-fill-rules-backup-${timestamp}.json`;
+
+  // 小于 1.5MB 时优先采用 Data URI 触发下载，避免 Chrome Popup 弹出「另存为」窗口时失焦销毁导致 Blob URL 提前失效（产出空文件或下载失败）
+  const byteSize = new Blob([jsonStr]).size;
   const a = document.createElement('a');
-  a.href = url;
-  a.download = `auto-fill-rules-backup-${new Date().toISOString().slice(0, 19)}.json`;
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => {
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, 100);
+  a.download = filename;
+  a.style.display = 'none';
+
+  if (byteSize < 1.5 * 1024 * 1024) {
+    a.href = `data:application/json;charset=utf-8,${encodeURIComponent(jsonStr)}`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      if (a.parentNode) a.parentNode.removeChild(a);
+    }, 1000);
+  } else {
+    const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      if (a.parentNode) a.parentNode.removeChild(a);
+      URL.revokeObjectURL(url);
+    }, 30000);
+  }
+  return true;
 }

@@ -79,6 +79,27 @@ const importStatusMessage = document.getElementById('importStatusMessage');
 
 // 导入规则暂存状态
 let pendingImportRules = [];
+let isStandalonePage = false;
+
+// 检测当前页面是否运行在 Chrome 扩展 Popup 浮层中（Popup 浮层内打开文件选择器或拖拽外部文件会导致失焦销毁）
+async function isRunningInPopup() {
+  if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.getCurrent !== 'function') {
+    return false;
+  }
+  try {
+    const currentTabObj = await chrome.tabs.getCurrent();
+    return !currentTabObj;
+  } catch {
+    return false;
+  }
+}
+
+function openImportModal() {
+  resetImportModal();
+  if (importModal) {
+    importModal.style.display = 'block';
+  }
+}
 
 function resetImportModal() {
   pendingImportRules = [];
@@ -111,15 +132,41 @@ function showImportStatus(success, message, count = 0) {
   }
 }
 
-function processImportContent(content) {
+function processImportContent(content, sourceName = '') {
   const result = parseImportRules(content);
   if (result.success) {
     pendingImportRules = result.rules;
-    showImportStatus(true, `✅ 成功解析 ${result.rules.length} 条规则，请选择导入模式后点击确认导入。`, result.rules.length);
+    const totalFields = result.rules.reduce((sum, r) => sum + (r.fields ? r.fields.length : 0), 0);
+    const totalGroups = result.rules.reduce((sum, r) => sum + (r.fillGroups ? r.fillGroups.length : 0), 0);
+    const prefix = sourceName ? `已读取「${sourceName}」，` : '';
+    showImportStatus(
+      true,
+      `✅ ${prefix}成功解析 ${result.rules.length} 条规则（共 ${totalFields} 个表单项、${totalGroups} 套数据组），请选择导入模式后点击确认导入。`,
+      result.rules.length
+    );
   } else {
     pendingImportRules = [];
-    showImportStatus(false, `❌ ${result.message}`, 0);
+    const prefix = sourceName ? `文件「${sourceName}」解析失败：` : '';
+    showImportStatus(false, `❌ ${prefix}${result.message}`, 0);
   }
+}
+
+function readImportFile(file) {
+  if (!file) return;
+  if (file.size === 0) {
+    pendingImportRules = [];
+    showImportStatus(false, `❌ 文件「${file.name}」内容为空（0 字节），请重新导出后再试`, 0);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = (re) => {
+    processImportContent(re.target.result, file.name);
+  };
+  reader.onerror = () => {
+    pendingImportRules = [];
+    showImportStatus(false, `❌ 读取文件「${file.name}」失败，请重试`, 0);
+  };
+  reader.readAsText(file, 'UTF-8');
 }
 const currentRulesList = document.getElementById('currentRulesList');
 const allRulesList = document.getElementById('allRulesList');
@@ -150,11 +197,28 @@ const triggerFillBtn = document.getElementById('triggerFillBtn');
 
 // 初始化
 document.addEventListener('DOMContentLoaded', async () => {
+  const urlParams = new URLSearchParams(window.location.search);
+  const inPopup = await isRunningInPopup();
+  isStandalonePage = urlParams.get('standalone') === '1' || (!inPopup && window.location.protocol === 'chrome-extension:');
+
+  if (isStandalonePage) {
+    document.body.classList.add('standalone-page');
+  }
+
   await loadCurrentPageUrl();
   await stopActivePicker();
   await loadState();
   setupEventListeners();
-  renderCurrentTab();
+
+  if (isStandalonePage) {
+    switchTab('all');
+  } else {
+    renderCurrentTab();
+  }
+
+  if (urlParams.get('action') === 'import') {
+    openImportModal();
+  }
 });
 
 // 加载当前页面URL
@@ -497,22 +561,37 @@ function setupEventListeners() {
   });
 
   moreOptionsBtn.addEventListener('click', () => moreOptionsDropdown.classList.toggle('show'));
-  exportRulesBtn.addEventListener('click', () => {
-    exportRulesToFile(rules);
+  exportRulesBtn.addEventListener('click', async () => {
     moreOptionsDropdown.classList.remove('show');
+    await loadState();
+    const exported = exportRulesToFile(rules);
+    if (exported) {
+      showNotification(`已导出 ${rules.length} 条规则`);
+    }
   });
 
-  // 导入规则按钮点击：打开导入弹窗
-  importRulesBtn.addEventListener('click', () => {
+  // 导入规则按钮点击：如果在扩展 Popup 浮层中，自动在独立标签页打开导入界面，彻底避免选择文件/拖拽时 Popup 失焦销毁
+  importRulesBtn.addEventListener('click', async () => {
     moreOptionsDropdown.classList.remove('show');
-    resetImportModal();
-    importModal.style.display = 'block';
+    const inPopup = await isRunningInPopup();
+    if (inPopup && chrome.runtime && typeof chrome.runtime.getURL === 'function' && chrome.tabs && typeof chrome.tabs.create === 'function') {
+      try {
+        const importPageUrl = chrome.runtime.getURL('src/popup/popup.html?standalone=1&action=import');
+        await chrome.tabs.create({ url: importPageUrl });
+        window.close();
+        return;
+      } catch (err) {
+        console.warn('打开独立导入标签页失败，回退至当前弹窗导入:', err);
+      }
+    }
+    openImportModal();
   });
 
   // 文件选择与拖拽事件
   if (importDropZone && rulesFileInput) {
     importDropZone.addEventListener('click', (e) => {
       if (e.target !== rulesFileInput) {
+        rulesFileInput.value = '';
         rulesFileInput.click();
       }
     });
@@ -520,14 +599,8 @@ function setupEventListeners() {
     rulesFileInput.addEventListener('change', (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (re) => {
-        processImportContent(re.target.result);
-      };
-      reader.onerror = () => {
-        showImportStatus(false, '❌ 读取文件失败，请重试');
-      };
-      reader.readAsText(file);
+      readImportFile(file);
+      rulesFileInput.value = '';
     });
 
     importDropZone.addEventListener('dragover', (e) => {
@@ -542,19 +615,30 @@ function setupEventListeners() {
 
     importDropZone.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       importDropZone.classList.remove('dragover');
-      const file = e.dataTransfer.files && e.dataTransfer.files[0];
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (re) => {
-        processImportContent(re.target.result);
-      };
-      reader.onerror = () => {
-        showImportStatus(false, '❌ 读取文件失败，请重试');
-      };
-      reader.readAsText(file);
+      readImportFile(file);
     });
   }
+
+  // 导入弹窗开启时，防止拖拽文件偏出虚线框导致浏览器直接导航打开 JSON 文件
+  window.addEventListener('dragover', (e) => {
+    if (importModal && importModal.style.display === 'block') {
+      e.preventDefault();
+    }
+  });
+  window.addEventListener('drop', (e) => {
+    if (importModal && importModal.style.display === 'block') {
+      e.preventDefault();
+      if (importDropZone) importDropZone.classList.remove('dragover');
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) {
+        readImportFile(file);
+      }
+    }
+  });
 
   // 展开/收起粘贴区域
   if (togglePasteAreaBtn && pasteAreaContainer) {
@@ -572,7 +656,7 @@ function setupEventListeners() {
 
   // 粘贴输入框输入事件
   if (importJsonTextarea) {
-    importJsonTextarea.addEventListener('input', (e) => {
+    const handleTextareaChange = (e) => {
       const val = e.target.value.trim();
       if (!val) {
         pendingImportRules = [];
@@ -580,7 +664,9 @@ function setupEventListeners() {
         return;
       }
       processImportContent(val);
-    });
+    };
+    importJsonTextarea.addEventListener('input', handleTextareaChange);
+    importJsonTextarea.addEventListener('change', handleTextareaChange);
   }
 
   // 确认导入
@@ -592,18 +678,34 @@ function setupEventListeners() {
 
     const selectedMode = document.querySelector('input[name="importMode"]:checked');
     const isOverwrite = selectedMode && selectedMode.value === 'overwrite';
+    const rulesToImport = JSON.parse(JSON.stringify(pendingImportRules));
+    const count = rulesToImport.length;
 
-    if (isOverwrite) {
-      rules = pendingImportRules;
-    } else {
-      rules = mergeRules(rules, pendingImportRules);
+    try {
+      if (isOverwrite) {
+        rules = rulesToImport;
+      } else {
+        const latest = await loadRulesFromStorage();
+        rules = mergeRules(latest.rules, rulesToImport);
+      }
+
+      await saveRules();
+      importModal.style.display = 'none';
+      resetImportModal();
+
+      // 若当前在「当前网址」Tab 且无匹配规则（如新标签页或独立导入页），自动切换到「所有规则」直观展示导入结果
+      const hasCurrentMatch = currentPageUrl && rules.some(r => matchesCurrentUrl(r, currentPageUrl, matchCache));
+      if (isStandalonePage || (currentTab === 'current' && !hasCurrentMatch)) {
+        switchTab('all');
+      } else {
+        renderCurrentTab();
+      }
+
+      showNotification(`成功导入 ${count} 条规则 (${isOverwrite ? '覆盖模式' : '合并模式'})`);
+    } catch (err) {
+      console.error('保存导入规则失败:', err);
+      showImportStatus(false, `❌ 保存导入规则失败: ${err.message || err}`, count);
     }
-
-    await saveRules();
-    importModal.style.display = 'none';
-    const count = pendingImportRules.length;
-    resetImportModal();
-    showNotification(`成功导入 ${count} 条规则 (${isOverwrite ? '覆盖模式' : '合并模式'})`);
   });
 
   cancelImportBtn.addEventListener('click', () => {

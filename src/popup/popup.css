@@ -1149,4 +1149,33 @@ h1 {
   cursor: pointer;
 }
 
+/* ===== 独立标签页模式（导入/配置管理） ===== */
+body.standalone-page {
+  width: 100%;
+  min-height: 100vh;
+  background: #F1F5F9;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 28px 16px;
+}
+
+body.standalone-page .container {
+  width: 100%;
+  max-width: 720px;
+  background: #FFFFFF;
+  border-radius: 12px;
+  box-shadow: 0 6px 24px rgba(15, 23, 42, 0.08);
+  border: 1px solid #E2E8F0;
+}
+
+body.standalone-page .rules-list {
+  max-height: calc(100vh - 220px);
+}
+
+body.standalone-page .modal {
+  padding-top: 48px;
+}
+
+
 

@@ -96,5 +96,18 @@
     characterData: false
   });
 
+  // 监听存储变更（例如通过导入页面或 Popup 更新规则后，立即刷新本页缓存与钥匙图标）
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+      if (changes.rules) {
+        filler.updateRulesCache(changes.rules.newValue || []);
+      }
+      if (changes.autoFillEnabled) {
+        filler.invalidateCache();
+      }
+    });
+  }
+
   autoExecuteRules();
 })();

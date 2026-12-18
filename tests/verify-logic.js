@@ -1,164 +1,38 @@
-// 测试多表单项与多数据组联动填充逻辑
+// 测试多表单项与多数据组联动填充逻辑（直接加载真实 src/popup/modules/storage.js 模块验证）
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 
-// 模拟 generateUUID
-function generateUUID() {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
-    const r = Math.random() * 16 | 0;
-    const v = c === 'x' ? r : (r & 0x3 | 0x8);
-    return v.toString(16);
-  });
+function loadStorageModule() {
+  const storagePath = path.resolve(__dirname, '../src/popup/modules/storage.js');
+  const rawSource = fs.readFileSync(storagePath, 'utf-8');
+  const transformed = rawSource
+    .replace(/export\s+async\s+function\s+(\w+)/g, 'async function $1')
+    .replace(/export\s+function\s+(\w+)/g, 'function $1')
+    + '\nmodule.exports = { generateUUID, normalizeRule, parseImportRules, mergeRules, loadRulesFromStorage, saveRulesToStorage, saveAutoFillStatus, buildExportPayload, exportRulesToFile };';
+
+  const moduleObj = { exports: {} };
+  const sandbox = {
+    module: moduleObj,
+    exports: moduleObj.exports,
+    Blob,
+    URL,
+    encodeURIComponent,
+    console,
+    setTimeout
+  };
+  vm.runInNewContext(transformed, sandbox, { filename: storagePath });
+  return moduleObj.exports;
 }
 
-// 规范化规则对象：支持多表单项（fields）与多数据组（fillGroups）
-function normalizeRule(rule) {
-  if (!rule || typeof rule !== 'object') {
-    rule = {};
-  }
-
-  // 确保 rule.id 始终存在且非空
-  rule.id = (typeof rule.id === 'string' && rule.id.trim()) ? rule.id.trim() : generateUUID();
-  rule.selectorType = 'xpath';
-
-  // 1. 规范化 urls 列表
-  if (!Array.isArray(rule.urls)) {
-    if (typeof rule.url === 'string' && rule.url.trim()) {
-      rule.urls = [rule.url.trim()];
-    } else {
-      rule.urls = [];
-    }
-  } else {
-    rule.urls = rule.urls.map(u => (typeof u === 'string' ? u.trim() : '')).filter(Boolean);
-  }
-
-  // 2. 规范化表单项列表 (fields)
-  if (!rule.fields || !Array.isArray(rule.fields) || rule.fields.length === 0) {
-    const fallbackSelector = typeof rule.selector === 'string' ? rule.selector.trim() : '';
-    rule.fields = [
-      {
-        id: generateUUID(),
-        name: '表单项 1',
-        selector: fallbackSelector
-      }
-    ];
-  } else {
-    rule.fields = rule.fields.map((f, idx) => ({
-      id: (f && f.id) || generateUUID(),
-      name: (f && typeof f.name === 'string' ? f.name.trim() : '') || `表单项 ${idx + 1}`,
-      selector: (f && typeof f.selector === 'string') ? f.selector.trim() : ''
-    }));
-  }
-
-  // 保持单 selector 字段与首个表单项同步（向后兼容）
-  rule.selector = rule.fields[0] ? rule.fields[0].selector : '';
-
-  // 3. 规范化数据分组列表 (fillGroups)
-  if (!rule.fillGroups || !Array.isArray(rule.fillGroups) || rule.fillGroups.length === 0) {
-    const defaultValues = {};
-    rule.fields.forEach(f => {
-      defaultValues[f.id] = typeof rule.fillValue === 'string' ? rule.fillValue : '';
-    });
-    rule.fillGroups = [
-      {
-        id: generateUUID(),
-        name: '默认分组',
-        isDefault: true,
-        values: defaultValues
-      }
-    ];
-  } else {
-    rule.fillGroups = rule.fillGroups.map((g, idx) => {
-      const gValues = (g && g.values && typeof g.values === 'object') ? { ...g.values } : {};
-      if (g && typeof g.value === 'string' && Object.keys(gValues).length === 0 && rule.fields[0]) {
-        gValues[rule.fields[0].id] = g.value;
-      }
-      rule.fields.forEach(f => {
-        if (typeof gValues[f.id] !== 'string') {
-          gValues[f.id] = '';
-        }
-      });
-
-      return {
-        id: (g && g.id) || generateUUID(),
-        name: (g && typeof g.name === 'string' ? g.name.trim() : '') || (idx === 0 ? '默认分组' : `分组 ${idx + 1}`),
-        isDefault: Boolean(g && g.isDefault),
-        values: gValues
-      };
-    });
-  }
-
-  // 确保至少有一个默认组
-  if (!rule.fillGroups.some(g => g.isDefault) && rule.fillGroups.length > 0) {
-    rule.fillGroups[0].isDefault = true;
-  }
-
-  const defaultGroup = rule.fillGroups.find(g => g.isDefault) || rule.fillGroups[0];
-  rule.fillValue = defaultGroup && rule.fields[0] ? (defaultGroup.values[rule.fields[0].id] || '') : '';
-
-  return rule;
-}
-
-function parseImportRules(rawContent) {
-  if (!rawContent || typeof rawContent !== 'string') {
-    return { success: false, message: '导入内容为空' };
-  }
-
-  const cleanContent = rawContent.replace(/^\uFEFF/, '').trim();
-  if (!cleanContent) {
-    return { success: false, message: '导入内容为空' };
-  }
-
-  let data;
-  try {
-    data = JSON.parse(cleanContent);
-  } catch (err) {
-    return { success: false, message: `JSON 语法解析失败: ${err.message}` };
-  }
-
-  let rawList = null;
-  if (Array.isArray(data)) {
-    rawList = data;
-  } else if (data && typeof data === 'object') {
-    if (Array.isArray(data.rules)) {
-      rawList = data.rules;
-    } else if (Array.isArray(data.data)) {
-      rawList = data.data;
-    } else if (data.fields || data.selector || data.urls || data.url) {
-      rawList = [data];
-    }
-  }
-
-  if (!rawList || !Array.isArray(rawList) || rawList.length === 0) {
-    return { success: false, message: '未找到规则数组，请确保 JSON 包含 rules 列表或直接为规则数组' };
-  }
-
-  const validRules = rawList
-    .filter(item => item && typeof item === 'object')
-    .map(item => normalizeRule(JSON.parse(JSON.stringify(item))));
-
-  if (validRules.length === 0) {
-    return { success: false, message: '规则列表中无可用有效规则' };
-  }
-
-  return { success: true, rules: validRules };
-}
-
-function mergeRules(existingRules, importedRules) {
-  const result = [...existingRules];
-  importedRules.forEach(newRule => {
-    let index = result.findIndex(r => r.id === newRule.id);
-    if (index === -1 && newRule.urls && newRule.urls.length > 0) {
-      index = result.findIndex(r => r.urls && r.urls.some(u => newRule.urls.includes(u)));
-    }
-
-    if (index !== -1) {
-      result[index] = newRule;
-    } else {
-      result.push(newRule);
-    }
-  });
-  return result;
-}
+const {
+  generateUUID,
+  normalizeRule,
+  parseImportRules,
+  mergeRules,
+  buildExportPayload
+} = loadStorageModule();
 
 // 获取规则在指定组名下的所有表单项填充值集合
 function getRuleGroupValues(rule, targetGroupName = null) {
@@ -473,5 +347,48 @@ assert.strictEqual(merged.find(r => r.id === 'r-1').fillGroups[0].values['f-1'],
 assert.strictEqual(merged.find(r => r.id === 'r-2').fillGroups[0].values['f-2'], 'b_val');
 assert.strictEqual(merged.find(r => r.id === 'r-3').urls[0], 'https://site-c.com');
 console.log('✅ 测试 10 (智能合并更新与追加规则) 通过');
+
+// 测试 11: 导出 -> Data URI 编码解码 -> 导入完整往返验证
+const exportPayload = buildExportPayload([multiFieldRule]);
+const exportedJson = JSON.stringify(exportPayload, null, 2);
+const encodedDataUri = `data:application/json;charset=utf-8,${encodeURIComponent(exportedJson)}`;
+const decodedJson = decodeURIComponent(encodedDataUri.split(',')[1]);
+const roundTripRes = parseImportRules(decodedJson);
+assert.strictEqual(roundTripRes.success, true);
+assert.strictEqual(roundTripRes.rules.length, 1);
+assert.strictEqual(roundTripRes.rules[0].urls[0], 'https://example.com/login');
+assert.strictEqual(roundTripRes.rules[0].fields.length, 3);
+assert.strictEqual(roundTripRes.rules[0].fillGroups.length, 2);
+assert.strictEqual(roundTripRes.rules[0].fillGroups[0].values['f_user'], 'admin');
+assert.strictEqual(roundTripRes.rules[0].fillGroups[0].values['f_pass'], 'admin123');
+assert.strictEqual(roundTripRes.rules[0].fillGroups[1].values['f_user'], 'tester1');
+console.log('✅ 测试 11 (导出与导入完整往返验证，配置信息完整保留) 通过');
+
+// 测试 12: 边界容错（数字填充值保留、空规则拦截、双重 JSON 序列化解包）
+const numericValueJson = JSON.stringify({
+  rules: [
+    {
+      urls: ['https://num.example.com'],
+      fields: [{ id: 101, name: '验证码', selector: "//input[@id='pin']" }],
+      fillGroups: [{ id: 201, name: '默认', isDefault: true, values: { '101': 123456 } }]
+    }
+  ]
+});
+const numRes = parseImportRules(numericValueJson);
+assert.strictEqual(numRes.success, true);
+assert.strictEqual(numRes.rules[0].fields[0].id, '101');
+assert.strictEqual(numRes.rules[0].fillGroups[0].values['101'], '123456');
+
+const doubleEncodedRes = parseImportRules(JSON.stringify(exportedJson));
+assert.strictEqual(doubleEncodedRes.success, true);
+assert.strictEqual(doubleEncodedRes.rules.length, 1);
+
+const emptyRulesRes = parseImportRules(JSON.stringify({ rules: [] }));
+assert.strictEqual(emptyRulesRes.success, false);
+assert(emptyRulesRes.message.includes('空'));
+
+const invalidObjectsRes = parseImportRules(JSON.stringify({ rules: [{ foo: 'bar' }] }));
+assert.strictEqual(invalidObjectsRes.success, false);
+console.log('✅ 测试 12 (数字填充值保留、双重编码兼容与空配置拦截) 通过');
 
 console.log('全部逻辑测试通过！🎉');
